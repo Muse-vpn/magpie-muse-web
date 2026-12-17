@@ -66,6 +66,8 @@ const muse = new Muse({
   hidden: mode === "hidden",
   proxy,
   fetchImpl,
+  mediaDir: path.join(dir, "media"),
+  mediaPort: port,
   onCookies: (id, cookies, exp, vm) => store.update(id, cookies, exp, vm),
   onLost: (why) => log(`${new Date().toTimeString().slice(0, 8)} browser lost (${why}) — a new one starts with the next request`),
 })
@@ -137,6 +139,7 @@ async function readUsage(account, maxAgeMs = 0) {
 
 let lastUse = Date.now()
 const server = createServer({
+  mediaDir: path.join(dir, "media"),
   muse,
   logins,
   store,

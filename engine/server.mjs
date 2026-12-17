@@ -4,6 +4,9 @@ import http from "node:http"
 import { randomUUID, timingSafeEqual } from "node:crypto"
 import { AuthError, expiryMs, PromptTooLongError, QuotaError, redact, renewSession } from "./muse.mjs"
 import { buildPrompt, PromptError } from "./prompt.mjs"
+import { lastUserTurn, MEDIA_MODELS, modelOf, MODELS, parseHints, wrapImagePrompt, wrapVideoPrompt } from "./media.mjs"
+import { createReadStream, existsSync, statSync } from "node:fs"
+import path from "node:path"
 import { functions, parseToolCalls, stripLabels, TOOLS_REMINDER, toolChoiceRequired, toolsPrompt } from "./tools.mjs"
 
 import { VERSION } from "./version.mjs"
@@ -97,7 +100,8 @@ p{margin:0;opacity:.75}
 </style></head><body><main><h1><span class="dot"></span>${title}</h1><p>${note}</p></main></body></html>`
 }
 
-export function createServer({ muse, logins, store, key, port = 18611, log = () => {}, onActivity = () => {}, onShutdown = () => {}, readUsage = (a, maxAgeMs) => muse.readUsage(a, { maxAgeMs }).catch(() => null), site = muse?.site }) {
+const videoTasks = new Map()
+export function createServer({ muse, logins, store, key, port = 18611, mediaDir = "", log = () => {}, onActivity = () => {}, onShutdown = () => {}, readUsage = (a, maxAgeMs) => muse.readUsage(a, { maxAgeMs }).catch(() => null), site = muse?.site }) {
   const busy = new Set()
 
   function authorize(req) {
@@ -118,14 +122,29 @@ export function createServer({ muse, logins, store, key, port = 18611, log = () 
     const payload = await body(req)
     const acct = account(req)
     meta.account = acct.id
+    const model = modelOf(payload.model)
+    meta.model = model
+    const expectMedia = MEDIA_MODELS[model] || ""
     let prompt
+    let referenceImages = []
     try {
-      prompt = buildPrompt(payload.messages)
+      if (expectMedia) {
+        const turn = lastUserTurn(payload.messages)
+        if (!turn.text && !turn.images.length) throw new PromptError("messages is empty")
+        referenceImages = turn.images
+        const hints = parseHints(turn.text)
+        const wrapped = expectMedia === "image"
+          ? wrapImagePrompt(turn.text, { aspect: hints.aspect, references: turn.images.length })
+          : wrapVideoPrompt(turn.text, { ...hints, references: turn.images.length })
+        prompt = { full: wrapped, last: wrapped, turns: 1 }
+      } else {
+        prompt = buildPrompt(payload.messages)
+      }
     } catch (err) {
       if (err instanceof PromptError) throw new HttpError(400, err.message, "invalid_request")
       throw err
     }
-    const toolNote = toolsPrompt(payload.tools, payload.tool_choice)
+    const toolNote = expectMedia ? "" : toolsPrompt(payload.tools, payload.tool_choice)
     const requiredTool = toolChoiceRequired(payload.tools, payload.tool_choice)
     if (toolNote) prompt = { ...prompt, full: `${prompt.full}\n\n${toolNote}`, last: prompt.last && `${prompt.last}\n\n${TOOLS_REMINDER}` }
     if (busy.has(acct.id)) throw new HttpError(429, "account busy", "account_busy", 1)
@@ -133,7 +152,7 @@ export function createServer({ muse, logins, store, key, port = 18611, log = () 
     const session = String(req.headers["x-muse-session"] || "").trim()
     meta.session = session
     // Each conversation has its own tab; the engine knows whether that tab already holds it.
-    const continuing = !!(session && prompt.turns > 1)
+    const continuing = !expectMedia && !!(session && prompt.turns > 1)
     const timing = {}
     const stream = payload.stream !== false
     const id = `chatcmpl-${randomUUID()}`
@@ -143,7 +162,7 @@ export function createServer({ muse, logins, store, key, port = 18611, log = () 
     let started = false
     let text = ""
     const chunk = (delta, finish = null) =>
-      `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model: MODEL, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`
+      `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`
     const begin = () => {
       if (started) return
       res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache", connection: "keep-alive" })
@@ -157,8 +176,14 @@ export function createServer({ muse, logins, store, key, port = 18611, log = () 
     // normal answer and never learn that the tool was expected.
     let holding = !!requiredTool
     let pending = ""
+    let heartbeat = null
     try {
-      for await (const delta of muse.chat(acct, prompt, { conversation: session, continuing, signal: ac.signal, timing, expectTools: !!toolNote })) {
+      if (stream && expectMedia) {
+        begin()
+        heartbeat = setInterval(() => { if (!res.writableEnded) res.write(": generating\n\n") }, 15_000)
+        heartbeat.unref?.()
+      }
+      for await (const delta of muse.chat(acct, prompt, { conversation: session, continuing, signal: ac.signal, timing, expectTools: !!toolNote, expectMedia, referenceImages })) {
         text += delta
         if (!stream || holding) continue
         let piece = delta
@@ -215,7 +240,7 @@ export function createServer({ muse, logins, store, key, port = 18611, log = () 
       if (!stream) {
         const message = { role: "assistant", content: toolCalls.length ? content || null : whole }
         if (toolCalls.length) message.tool_calls = toolCalls
-        json(res, 200, { id, object: "chat.completion", created, model: MODEL, choices: [{ index: 0, message, finish_reason: finish }] })
+        json(res, 200, { id, object: "chat.completion", created, model, choices: [{ index: 0, message, finish_reason: finish }] })
         return
       }
       begin()
@@ -248,6 +273,7 @@ export function createServer({ muse, logins, store, key, port = 18611, log = () 
         res.end("data: [DONE]\n\n")
       }
     } finally {
+      if (heartbeat) clearInterval(heartbeat)
       busy.delete(acct.id)
       // what the answer spent shows on the card soon after, read at most every 2 minutes
       if (!ac.signal.aborted) setTimeout(() => readUsage(acct, USAGE_AFTER_CHAT_MS), 1500).unref?.()
@@ -278,7 +304,7 @@ export function createServer({ muse, logins, store, key, port = 18611, log = () 
     "GET /v1/health": (req, res) => json(res, 200, { ok: true, engine: "muse-web", version: VERSION, accounts: store.count() }),
     "GET /v1/models": (req, res) => {
       authorize(req)
-      json(res, 200, { object: "list", data: [{ id: MODEL, object: "model", owned_by: "muse.ai" }] })
+      json(res, 200, { object: "list", data: MODELS.map((id) => ({ id, object: "model", owned_by: "muse.ai" })) })
     },
     // Account handles only: a connector edition needs to let the user pick one without reading
     // the engine's accounts.json or any cookie.
@@ -321,6 +347,51 @@ export function createServer({ muse, logins, store, key, port = 18611, log = () 
         ...(expires ? { until: new Date(expires).toISOString() } : {}),
       })
     },
+    "POST /v1/images/generations": async (req, res, meta) => {
+      authorize(req)
+      const payload = await body(req)
+      const acct = account(req)
+      meta.account = acct.id
+      const refs = [].concat(payload.image || payload.images || []).filter(Boolean)
+      const hints = parseHints(`${payload.prompt || ""} ${payload.size || ""}`)
+      const wrapped = wrapImagePrompt(payload.prompt || "", { aspect: hints.aspect, references: refs.length })
+      if (busy.has(acct.id)) throw new HttpError(429, "account busy", "account_busy", 1)
+      busy.add(acct.id)
+      try {
+        let text = ""
+        for await (const d of muse.chat(acct, { full: wrapped, last: wrapped, turns: 1 }, { expectMedia: "image", referenceImages: refs, timing: {} })) text += d
+        const url = (text.match(/!\[[^\]]*\]\(([^)]+)\)/) || [])[1] || ""
+        if (!url) throw new HttpError(503, "图片已生成但未能取回", "media_not_returned", 5)
+        json(res, 200, { created: Math.floor(Date.now() / 1000), data: [{ url }] })
+      } finally { busy.delete(acct.id) }
+    },
+    "POST /v1/videos": async (req, res, meta) => {
+      authorize(req)
+      const payload = await body(req)
+      const acct = account(req)
+      meta.account = acct.id
+      const refs = [].concat(payload.image || payload.images || []).filter(Boolean)
+      const hints = parseHints(`${payload.prompt || ""} ${payload.aspect_ratio || ""} ${payload.duration || ""}秒`)
+      const wrapped = wrapVideoPrompt(payload.prompt || "", { ...hints, references: refs.length })
+      if (busy.has(acct.id)) throw new HttpError(429, "account busy", "account_busy", 1)
+      busy.add(acct.id)
+      const id = `task_${randomUUID().replaceAll("-", "").slice(0, 24)}`
+      const task = { id, status: "queued", progress: 0 }
+      videoTasks.set(id, task)
+      ;(async () => {
+        task.status = "in_progress"; task.progress = 10
+        try {
+          let text = ""
+          for await (const d of muse.chat(acct, { full: wrapped, last: wrapped, turns: 1 }, { expectMedia: "video", referenceImages: refs, timing: {} })) text += d
+          const url = (text.match(/\[[^\]]*\]\(([^)]+)\)/) || [])[1] || ""
+          if (!url) throw new Error("视频已生成但未能取回")
+          task.status = "succeeded"; task.progress = 100; task.result = { url }
+        } catch (err) {
+          task.status = "failed"; task.error = { message: redact(err.message) }
+        } finally { busy.delete(acct.id) }
+      })()
+      json(res, 200, task)
+    },
     "POST /v1/shutdown": (req, res) => {
       authorize(req)
       json(res, 200, { ok: true })
@@ -349,6 +420,17 @@ export function createServer({ muse, logins, store, key, port = 18611, log = () 
         const state = logins.status(m[1])
         if (!state) throw new HttpError(404, "no such login", "login_not_found")
         json(res, 200, state)
+      } else if (req.method === "GET" && (m = url.pathname.match(/^\/v1\/videos\/([\w-]+)$/))) {
+        authorize(req)
+        const task = videoTasks.get(m[1])
+        if (!task) throw new HttpError(404, "no such video task", "task_not_found")
+        json(res, 200, task)
+      } else if (req.method === "GET" && (m = url.pathname.match(/^\/media\/([a-f0-9]{32}\.(?:mp4|webm|png|jpg|webp))$/))) {
+        const file = mediaDir && path.join(mediaDir, m[1])
+        if (!file || !existsSync(file)) throw new HttpError(404, "no such media", "media_not_found")
+        const type = { ".mp4": "video/mp4", ".webm": "video/webm", ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp" }[path.extname(file)]
+        res.writeHead(200, { "content-type": type, "content-length": statSync(file).size, "cache-control": "private, max-age=86400" })
+        createReadStream(file).pipe(res)
       } else if (req.method === "GET" && (m = url.pathname.match(/^\/login\/([\w-]+)$/))) {
         const html = loginPage(logins.status(m[1]))
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" })

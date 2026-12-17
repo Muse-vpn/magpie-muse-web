@@ -12,6 +12,10 @@ import { launchBrowser } from "./browser.mjs"
 // sets them, never waited for.
 export const ESSENTIAL = ["hatch_sess", "hatch_native_auth_device"]
 
+import { mkdirSync, writeFileSync } from "node:fs"
+import { randomBytes } from "node:crypto"
+import path from "node:path"
+
 export class AuthError extends Error {}
 export class GenerationError extends Error {}
 // muse.ai says the account has used up its allowance: another account should answer.
@@ -414,6 +418,8 @@ export class Muse {
     loadMs = 30_000,
     onCookies = () => {},
     onLost = () => {},
+    mediaDir = "",
+    mediaPort = 18611,
   }) {
     this.onLost = onLost
     this.site = site.replace(/\/+$/, "")
@@ -427,6 +433,8 @@ export class Muse {
     this.stopQuietMs = stopQuietMs
     this.loadMs = loadMs
     this.onCookies = onCookies
+    this.mediaDir = mediaDir
+    this.mediaPort = mediaPort
     this.accounts = new Map()
     // account id → {at, plan, windows}; survives the browser closing, read again when it runs
     this.usage = new Map()
@@ -840,17 +848,117 @@ export class Muse {
   }
 
   // blob: URLs only exist in this browser. A client can render an https URL or a data URL.
+  // Small media go out as data URLs; large media (video) are extracted in chunks, saved under
+  // the engine data dir, and served back over loopback under an unguessable name.
   async replyMedia(page, media) {
     const items = []
     for (const m of media || []) {
       let url = String(m.src || "")
-      if (url.startsWith("blob:")) {
-        const read = `(async function(src){try{var r=await fetch(src);var b=await r.blob();if(!b.size||b.size>${6 << 20})return "";return await new Promise(function(res){var fr=new FileReader();fr.onload=function(){res(String(fr.result||""))};fr.onerror=function(){res("")};fr.readAsDataURL(b)})}catch(e){return ""}})(${JSON.stringify(url)})`
-        url = String(await page.js(read, { awaitPromise: true, timeoutMs: 20_000 }).catch(() => "") || "")
+      if (m.kind === "image") url = await this.originalImageSrc(page, url).catch(() => url)
+      if (url.startsWith("blob:") || url.startsWith("data:")) {
+        const hosted = await this.hostMedia(page, url, m.kind).catch(() => "")
+        if (hosted) { items.push({ kind: m.kind, url: hosted }); continue }
+        if (url.startsWith("blob:")) {
+          const read = `(async function(src){try{var r=await fetch(src);var b=await r.blob();if(!b.size||b.size>${6 << 20})return "";return await new Promise(function(res){var fr=new FileReader();fr.onload=function(){res(String(fr.result||""))};fr.onerror=function(){res("")};fr.readAsDataURL(b)})}catch(e){return ""}})(${JSON.stringify(url)})`
+          url = String(await page.js(read, { awaitPromise: true, timeoutMs: 20_000 }).catch(() => "") || "")
+        }
       }
       if (url) items.push({ kind: m.kind, url })
     }
     return mediaMarkdown(items)
+  }
+
+  // Best effort original resolution: open the attachment viewer and take the largest image in
+  // the dialog; fall back to the bubble src when anything about that fails.
+  async originalImageSrc(page, src) {
+    if (!src) return src
+    const opened = await page.js(`(function(src){
+      var imgs=[].slice.call(document.querySelectorAll('img')).filter(function(i){return (i.currentSrc||i.src)===src});
+      var img=imgs[imgs.length-1]; if(!img) return '';
+      (img.closest('[data-testid^="hatch-chat-attachment-presentation-"]')||img).click();
+      return 'clicked';})(${JSON.stringify(src)})`).catch(() => "")
+    if (opened !== "clicked") return src
+    try {
+      for (let i = 0; i < 20; i++) {
+        await sleep(250)
+        const found = await page.js(`(function(){
+          var d=document.querySelector('[role="dialog"],[aria-modal="true"]'); if(!d) return '';
+          var best='', area=0;
+          d.querySelectorAll('img').forEach(function(i){
+            var a=(i.naturalWidth||0)*(i.naturalHeight||0);
+            if(a>area){area=a;best=i.currentSrc||i.src||''}});
+          return area>0?best:'';})()`).catch(() => "")
+        if (found) return found
+      }
+      return src
+    } finally {
+      await page.js(`(function(){var d=document.querySelector('[role="dialog"],[aria-modal="true"]');
+        var b=d&&d.querySelector('button[aria-label*="close" i],button[aria-label*="关闭"]');
+        if(b)b.click(); else document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));})()`).catch(() => {})
+    }
+  }
+
+  async hostMedia(page, src, kind) {
+    if (!this.mediaDir) return ""
+    const meta = await page.js(`(async function(src){
+      var r=await fetch(src); var b=await r.blob();
+      window.__museMediaBlob=b;
+      return JSON.stringify({size:b.size,type:b.type});})(${JSON.stringify(src)})`,
+      { awaitPromise: true, timeoutMs: 30_000 })
+    const { size, type } = JSON.parse(meta || "{}")
+    if (!size) return ""
+    const ext = /mp4/.test(type) ? ".mp4" : /webm/.test(type) ? ".webm" : /png/.test(type) ? ".png"
+      : /jpe?g/.test(type) ? ".jpg" : /webp/.test(type) ? ".webp" : kind === "video" ? ".mp4" : ".png"
+    const chunks = []
+    const CHUNK = 768 * 1024
+    for (let off = 0; off < size; off += CHUNK) {
+      const b64 = await page.js(`(async function(off,len){
+        var buf=await window.__museMediaBlob.slice(off,off+len).arrayBuffer();
+        var bytes=new Uint8Array(buf), bin='';
+        for(var i=0;i<bytes.length;i+=32768) bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+32768));
+        return btoa(bin);})(${off},${CHUNK})`, { awaitPromise: true, timeoutMs: 30_000 })
+      if (!b64) return ""
+      chunks.push(Buffer.from(b64, "base64"))
+    }
+    mkdirSync(this.mediaDir, { recursive: true })
+    const name = `${randomBytes(16).toString("hex")}${ext}`
+    writeFileSync(path.join(this.mediaDir, name), Buffer.concat(chunks), { mode: 0o600 })
+    return `http://127.0.0.1:${this.mediaPort}/media/${name}`
+  }
+
+  // Reference images for image/video generation: write data URLs to temp files and set them on
+  // the composer's file input via CDP, the way muse2api attaches uploads. Best effort: a page
+  // without a file input simply generates from text alone, and the caller hears about it.
+  async attachImages(page, images) {
+    const files = []
+    const { mkdtempSync } = await import("node:fs")
+    const os = await import("node:os")
+    const dir = mkdtempSync(path.join(os.tmpdir(), "muse-web-ref-"))
+    for (const [i, url] of (images || []).entries()) {
+      let buf = null, ext = ".png"
+      if (String(url).startsWith("data:")) {
+        const m = String(url).match(/^data:image\/(\w+);base64,(.*)$/s)
+        if (!m) continue
+        ext = m[1] === "jpeg" ? ".jpg" : `.${m[1]}`
+        buf = Buffer.from(m[2], "base64")
+      } else if (/^https:\/\//.test(String(url))) {
+        const r = await this.fetchImpl(url, { signal: AbortSignal.timeout(30_000) }).catch(() => null)
+        if (!r?.ok) continue
+        buf = Buffer.from(await r.arrayBuffer())
+      }
+      if (!buf?.length) continue
+      const file = path.join(dir, `ref-${i}${ext}`)
+      writeFileSync(file, buf, { mode: 0o600 })
+      files.push(file)
+    }
+    if (!files.length) return 0
+    await page.send("DOM.enable").catch(() => {})
+    const doc = await page.send("DOM.getDocument", { depth: -1 })
+    const found = await page.send("DOM.querySelector", { nodeId: doc.root.nodeId, selector: 'input[type="file"]' })
+    if (!found?.nodeId) throw new GenerationError("页面上找不到上传入口，参考图没能附上")
+    await page.send("DOM.setFileInputFiles", { nodeId: found.nodeId, files })
+    await sleep(1500)
+    return files.length
   }
 
   // Renews the account's session over HTTP and wakes its VM without a page. A 200 from wake
@@ -889,7 +997,7 @@ export class Muse {
   // Yields text deltas for one conversation on the named account. prompt is {full, last}: last
   // is sent only when the conversation continues and the page can go back to its thread.
   // timing, when given, gets tabMs (getting the page ready) and firstMs (send → first text).
-  async *chat(account, prompt, { conversation = "", continuing = false, signal, timing = {}, expectTools = false } = {}) {
+  async *chat(account, prompt, { conversation = "", continuing = false, signal, timing = {}, expectTools = false, expectMedia = "", referenceImages = [] } = {}) {
     const t0 = Date.now()
     timing.how = await this.home(account)
     const a = this.accounts.get(account.id)
@@ -901,13 +1009,15 @@ export class Muse {
       const text = continues && prompt.last ? prompt.last : prompt.full
       timing.sent = text === prompt.full ? "full" : "last"
       timing.tabMs = Date.now() - t0
+      if (expectMedia && referenceImages.length) await this.attachImages(page, referenceImages)
       const base = await this.poll(page)
       const seenMedia = new Set((base.media || []).map((m) => m.src))
       const sentHow = await this.send(page, text)
       if (sentHow === "not-sent") throw new GenerationError("消息没有发出去（输入框还在，发送按钮没有响应）")
       const sentAt = Date.now()
-      const deadline = sentAt + this.chatTimeoutMs
-      const firstBy = Math.min(deadline, sentAt + this.firstTokenMs)
+      const mediaMs = expectMedia === "video" ? 660_000 : expectMedia === "image" ? 300_000 : 0
+      const deadline = sentAt + Math.max(this.chatTimeoutMs, mediaMs)
+      const firstBy = Math.min(deadline, sentAt + (expectMedia ? mediaMs : this.firstTokenMs))
       let sent = ""
       let last = null
       let changedAt = sentAt
@@ -997,14 +1107,14 @@ export class Muse {
           wasStop = stop
           if (!stop) changedAt = Date.now()
         }
-        const waitingMedia = polled.cnt > base.cnt && polled.pending && Date.now() - (pendingSince || Date.now()) < 20_000
+        const waitingMedia = polled.cnt > base.cnt && polled.pending && Date.now() - (pendingSince || Date.now()) < (expectMedia ? mediaMs : 20_000)
         if (txt && txt !== last) {
           const { delta, sent: next } = settle(sent, txt)
           sent = next
           if (delta) yield delta
           last = txt
           changedAt = Date.now()
-        } else if (!waitingMedia && (txt || media.length) && Date.now() - changedAt >= (stop ? this.stopQuietMs : quiet)) {
+        } else if (!waitingMedia && (txt || media.length) && !(expectMedia && !media.some((m) => m.kind === expectMedia) && Date.now() - sentAt < mediaMs) && Date.now() - changedAt >= (stop ? this.stopQuietMs : quiet)) {
           await appendMedia()
           await this.remember(a, page, conversation)
           const tail = flush()
